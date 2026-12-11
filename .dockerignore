@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!LICENSE
+!hopper/
+hopper/**
+!hopper/*.py
+!tests/
+tests/**
+!tests/*.py

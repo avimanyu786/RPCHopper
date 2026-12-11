@@ -1,0 +1,50 @@
+# Architecture and operating limits
+
+RPCHopper runs one Python process with bounded inbound HTTP concurrency and separate health, discovery and indexing loops. It uses standard-library HTTP, TLS and SQLite. Each public RPC provider speaks the same EVM JSON-RPC protocol. Ethereum mainnet boots with PublicNode, dRPC and Flashbots. The endpoint list and the expected genesis are explicit configuration that operators can review. [Ethereum JSON-RPC](https://ethereum.org/developers/docs/apis/json-rpc/), [PublicNode](https://ethereum.publicnode.com/), [dRPC](https://drpc.org/chainlist/ethereum-mainnet-rpc), [Flashbots](https://docs.flashbots.net/flashbots-protect/quick-start), [Geth network configuration](https://github.com/ethereum/go-ethereum/blob/master/params/config.go)
+
+## Endpoint admission and routing
+
+| Decision | Reason and consequence |
+| --- | --- |
+| Fetch the chain-specific public registry document | Reading a bounded snapshot avoids downloading every chain. Refresh reconciles additions and removals atomically. Failure preserves the last in-memory snapshot. Seeds survive refresh and can bootstrap a restart during a registry outage. [Public chain registry](https://github.com/ethereum-lists/chains) |
+| Admit at most 32 endpoints across seeds and discovery | One candidate per hostname bounds the probing load. The registry supplies addresses only. Operator identity for voting comes from local configuration. |
+| Restrict outbound connections to public HTTPS | Download and RPC code validate all DNS answers, connect to a checked numeric address and verify the original TLS hostname. Redirects, user information, custom ports, query strings, templates, IP literals and private or special-use addresses are rejected. Use an egress firewall when a host has custom routes to private infrastructure. |
+| Validate identity and sample heads | Periodic probes check the chain ID, optional genesis and current height. Capability probes and real requests teach the router about methods, finalized tags and pruned historical state. Freshness expires. Comparing heads against a trusted majority helps identify responsive but lagging nodes. |
+| Prefer low latency and low load | An exponentially weighted latency estimate and in-flight count inform selection. Each attempt atomically reserves endpoint and operator tokens. Probes and index reads use the same quotas as client traffic. |
+| Retry eligible read failures | A request can try up to four distinct eligible endpoints. Transport failures trigger increasing, jittered cooldowns. Repeated failures open the circuit. One half-open trial may test recovery. Rate-limit responses also cool down the operator group. HTTP Retry-After supports both delay seconds and HTTP dates. Application errors such as execution reverts propagate. |
+| Keep ingestion private and bounded | The default limit is 16 active clients, a 256 KiB request, 16 members per batch, 8 MiB per upstream response and 12 MiB for an assembled HTTP reply. Client-facing upstream work shares a 30-second budget. System DNS resolution follows OS resolver timeouts. |
+
+An operator label defines a trust and quota boundary. Different hostnames can belong to the same company or use a common backend. Configure known aliases together and review changes of ownership. Unattributed endpoints share one conservative quota bucket and zero quorum votes. Public providers may impose per-IP, per-day, method-weighted or dynamic quotas beyond this process's token buckets. Other applications and other gateway replicas can consume the same allowance. Quota accounting is local to the process. Server-specified cooldowns persist across process restarts that use the same database. Set limits for the actual deployment.
+
+## Finalized verification and indexing
+
+For a configured set of `N` independent operator groups, a verified operation needs at least `max(configured_quorum, floor(N/2) + 1)` matching groups. The gateway freezes this threshold before considering healthy groups. Each group gets a single vote, including groups with multiple endpoints.
+
+1. Read the finalized tag from the eligible groups. With heads at 103, 102 and 98 and a two-vote threshold, select height 102. It is the highest finalized height reported or exceeded by at least two groups.
+2. Re-read that height numerically and compare the number, hash and parent hash. A provider whose finalized tag contradicts its numeric response at the same height loses its vote.
+3. For verified historical reads, establish agreement on the requested header as well. Pin state reads to the agreed hash with `requireCanonical: true`. Compare the typed results from operators that agreed on that block. A verified full block is fetched by hash and requires agreement on the returned block. Providers with incompatible extensions or unsupported hash selectors can make a verified call unavailable. [EIP-1898](https://eips.ethereum.org/EIPS/eip-1898)
+
+This is agreement among public RPC operators. It assumes their independence and sufficient honest responses. It does not validate consensus signatures, reconstruct Ethereum state roots or cryptographically prove RPC values. Ordinary reads, including ordinary finalized-tag reads, use the single-provider path. The `hopper_*` methods make the stronger trust policy visible at the call site.
+
+The index stores the number, block hash and parent hash for each height it covers. Each batch verifies headers, checks parent links and atomically appends against the expected durable tip. A competing writer or a failed transaction leaves a consistent prefix. A remote finalized head below the local tip pauses advancement. A verified change of hash at the indexed tip triggers a binary search for the common ancestor, followed by an atomic rewind and a fresh verified append on the next pass. The original index floor survives a rewind and restart. A conflict with an indexed block zero halts reconciliation. This index supports header history; it does not persist transactions, receipts or event logs.
+
+## Caching, coalescing and logs
+
+| Data | Storage and invalidation |
+| --- | --- |
+| Hash-addressed state and block counts | Cache a well-formed balance, transaction count, code, storage slot, transaction count by block hash or uncle count by block hash. State calls must specify an EIP-1898 block hash with canonicality absent or false. Results retain the trust level of the original ordinary read. |
+| Moving, canonically constrained, failed or null reads | Query again on the next read. Overlapping identical read requests share a live result or error through an in-process future. The caller's JSON-RPC ID is applied separately. Verified operations have independent flight keys and always reacquire votes. |
+| Persistent state | SQLite uses transactions, WAL and full synchronous commits. Chain ID and optional genesis partition cache, headers and index origin. A bounded FIFO cache holds up to 4,096 entries and 64 MiB of serialized results per chain ID and configured genesis. Index size grows with coverage. SQLite pages, WAL and filesystem overhead require additional space. |
+| Process-local state | Health, per-method capability information, in-flight requests, token buckets and transient failure backoff are rebuilt after restart. SQLite stores rate-limit holds and server-specified retry times. A persistence error leaves the in-memory hold active and increments the cooldown-store error metric. A fresh process starts by validating endpoints. |
+
+For `eth_getLogs`, the gateway resolves moving range boundaries once, converts them to inclusive numeric ranges and initially requests up to 1,024 blocks per page. A recognized range or size error halves the window. Successful pages grow it again. It validates returned log shape, height, block hash conflicts, addresses and topics, deduplicates by block height and log index, and sorts the final result. A single block that still exceeds the limits can fail the entire request. A block-hash query remains bound to its specified hash. Pending ranges have no stable height and return an invalid-params error.
+
+Default request ceilings are 100,000 blocks, 256 page attempts, 10,000 logs and 8 MiB of assembled logs. Exceeding a ceiling returns an error without a partial result. Silent upstream omission below a known cap is indistinguishable from a sparse range. Numeric pagination across unfinalized blocks can also span a reorganisation. Use a finalized range or a specific block hash for reproducible queries.
+
+## Deployment and recovery
+
+Expose the built-in listener to trusted clients. The supplied Compose configuration publishes on IPv4 loopback, drops Linux capabilities, uses a non-root UID and mounts the application filesystem read-only. The database volume needs local filesystem locking and sufficient disk space. A full disk can stop index advancement. Cache write failures allow live RPC reads to continue.
+
+For a consistent cold backup, stop the gateway and archive the named volume including any SQLite sidecar files. Restore it before restarting the same chain and genesis configuration. Use SQLite's backup API for an online backup. A single active gateway per operator budget avoids multiplying downstream rate limits. Changing `--index-start` affects a new index. Use a separate database to build different historical coverage alongside an existing index.
+
+Monitor readiness, upstream cooldowns, failed worker passes, cache errors, verification failures, reorg count and index lag. Liveness stays healthy during provider outages so a restart loop cannot mask an outage. Status and metrics omit raw URLs, RPC payloads and upstream diagnostic text. Application logs record fixed events and error classes. Each upstream call opens a fresh verified TLS connection. Deployment throughput depends in part on DNS and handshake latency. The test suite uses temporary state and simulated operators, including a TLS identity generated for the test. Public endpoint availability, shared infrastructure and real-world throughput remain deployment-dependent.

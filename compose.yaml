@@ -1,0 +1,33 @@
+services:
+  hopper:
+    build:
+      context: .
+      target: runtime
+    ports:
+      - "127.0.0.1:8545:8545"
+    volumes:
+      - data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    stop_grace_period: 2m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8545/healthz',timeout=2).close()"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+  tests:
+    profiles: [test]
+    build:
+      context: .
+      target: tests
+    network_mode: none
+    extra_hosts: ["upstream.invalid=127.0.0.1"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=96m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+volumes:
+  data: {}
